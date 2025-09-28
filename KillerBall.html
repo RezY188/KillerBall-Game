@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Juego de Disparos 2D - Móvil</title>
+  <style>
+    html, body {
+      height: 100%;
+      margin: 0;
+      background: #fff;
+      -webkit-user-select: none;
+      user-select: none;
+      touch-action: none; /* evita scrolling con gestos en canvas */
+      font-family: Arial, sans-serif;
+    }
+
+    #gameCanvas {
+      display: block;
+      background: #ffffff;
+      margin: 0;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    #score {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      font-size: 20px;
+      font-weight: bold;
+      color: black;
+      z-index: 10;
+      user-select: none;
+    }
+
+    #restartBtn {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      padding: 14px 26px;
+      font-size: 20px;
+      background: #28a745;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      display: none;
+      z-index: 11;
+      user-select: none;
+    }
+
+    /* Indicador breve para controles (opcional) */
+    #controlsHint {
+      position: fixed;
+      bottom: 12px;
+      left: 12px;
+      font-size: 14px;
+      color: #333;
+      background: rgba(255,255,255,0.9);
+      padding: 6px 8px;
+      border-radius: 6px;
+      z-index: 10;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="score">Puntos: 0</div>
+  <button id="restartBtn">Volver a jugar</button>
+  <div id="controlsHint">Joystick izquierda — Toca derecha para apuntar/disparar</div>
+  <canvas id="gameCanvas"></canvas>
+
+<script>
+(() => {
+  // --- CONFIG ---
+  const PLAYER_RADIUS = 16;
+  const PLAYER_COLOR = '#2b6ef6';
+  const GUN_COLOR = '#2db34a';
+  const PLAYER_SPEED = 4.2;
+
+  const PROJECTILE_RADIUS = 5;
+  const PROJECTILE_COLOR = '#2db34a';
+  const PROJECTILE_SPEED = 12;
+  const FIRE_RATE = 180; // ms entre disparos cuando mantienes el toque derecho
+
+  const ENEMY_RADIUS = 16;
+  const ENEMY_COLOR = '#e03a3a';
+  const BASE_ENEMY_SPEED = 1.4;
+  let enemySpeedMultiplier = 1;
+
+  const SPAWN_INTERVAL = 1800; // ms
+
+  // --- ELEMENTS ---
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const scoreElem = document.getElementById('score');
+  const restartBtn = document.getElementById('restartBtn');
+
+  // Resize + DPR handling
+  function fitCanvasToScreen() {
+    const ratio = window.devicePixelRatio || 1;
+    canvas.style.width = window.innerWidth + 'px';
+    canvas.style.height = window.innerHeight + 'px';
+    canvas.width = Math.floor(window.innerWidth * ratio);
+    canvas.height = Math.floor(window.innerHeight * ratio);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  }
+  window.addEventListener('resize', fitCanvasToScreen);
+  fitCanvasToScreen();
+
+  // Game state
+  let WIDTH = canvas.clientWidth;
+  let HEIGHT = canvas.clientHeight;
+
+  let player = { x: WIDTH / 2, y: HEIGHT / 2 };
+  let projectiles = [];
+  let enemies = [];
+  let score = 0;
+  let gameOver = false;
+
+  // Input state
+  let keysPressed = {};
+  let mousePos = { x: WIDTH / 2, y: HEIGHT / 2 };
+
+  // --- TOUCH CONTROL STATE (joystick left, aim right) ---
+  // We'll track touch identifiers to know cuál touch es el joystick y cual el de apuntado.
+  let joystick = {
+    active: false,
+    touchId: null,
+    startX: 0, startY: 0,
+    currentX: 0, currentY: 0,
+    dx: 0, dy: 0,
+    baseRadius: Math.min(window.innerWidth, window.innerHeight) * 0.16, // grande
+    knobRadius: Math.min(window.innerWidth, window.innerHeight) * 0.08
+  };
+
+  let aiming = {
+    active: false,
+    touchId: null,
+    x: player.x,
+    y: player.y,
+    lastShot: 0
+  };
+
+  // Desktop fallback: mouse right side aims/shoots; left mouse click no longer needed.
+  let mouseDownRight = false;
+
+  // Timing
+  let lastSpawn = 0;
+  let lastTime = 0;
+
+  // Utilities
+  function distance(x1, y1, x2, y2) {
+    return Math.hypot(x2 - x1, y2 - y1);
+  }
+
+  // --- SPAWN ENEMY ---
+  function spawnEnemy() {
+    const edge = Math.floor(Math.random() * 4);
+    let x, y;
+    switch (edge) {
+      case 0: x = Math.random() * WIDTH; y = -ENEMY_RADIUS - 10; break; // top
+      case 1: x = WIDTH + ENEMY_RADIUS + 10; y = Math.random() * HEIGHT; break; // right
+      case 2: x = Math.random() * WIDTH; y = HEIGHT + ENEMY_RADIUS + 10; break; // bottom
+      case 3: x = -ENEMY_RADIUS - 10; y = Math.random() * HEIGHT; break; // left
+    }
+    enemies.push({ x, y });
+  }
+
+  // --- SHOOT ---
+  function spawnProjectileTowards(x, y) {
+    const angle = Math.atan2(y - player.y, x - player.x);
+    const vx = Math.cos(angle) * PROJECTILE_SPEED;
+    const vy = Math.sin(angle) * PROJECTILE_SPEED;
+    projectiles.push({
+      x: player.x + Math.cos(angle) * (PLAYER_RADIUS + 6),
+      y: player.y + Math.sin(angle) * (PLAYER_RADIUS + 6),
+      vx, vy
+    });
+  }
+
+  // --- UPDATE FUNCTIONS ---
+  function updatePlayer(delta) {
+    // Use joystick if active, otherwise keyboard
+    let moveX = 0, moveY = 0;
+    if (joystick.active) {
+      // Calculate direction from joystick dx,dy normalized
+      const len = Math.hypot(joystick.dx, joystick.dy);
+      if (len > 0.1) {
+        moveX = (joystick.dx / len) * PLAYER_SPEED;
+        moveY = (joystick.dy / len) * PLAYER_SPEED;
+      }
+    } else {
+      if (keysPressed['w'] || keysPressed['arrowup']) moveY -= 1;
+      if (keysPressed['s'] || keysPressed['arrowdown']) moveY += 1;
+      if (keysPressed['a'] || keysPressed['arrowleft']) moveX -= 1;
+      if (keysPressed['d'] || keysPressed['arrowright']) moveX += 1;
+      if (moveX !== 0 || moveY !== 0) {
+        const len = Math.hypot(moveX, moveY);
+        moveX = (moveX / len) * PLAYER_SPEED;
+        moveY = (moveY / len) * PLAYER_SPEED;
+      }
+    }
+
+    player.x += moveX;
+    player.y += moveY;
+    // clamp
+    player.x = Math.max(PLAYER_RADIUS, Math.min(WIDTH - PLAYER_RADIUS, player.x));
+    player.y = Math.max(PLAYER_RADIUS, Math.min(HEIGHT - PLAYER_RADIUS, player.y));
+  }
+
+  function updateProjectiles() {
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const p = projectiles[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      if (p.x < -50 || p.x > WIDTH + 50 || p.y < -50 || p.y > HEIGHT + 50) {
+        projectiles.splice(i, 1);
+      }
+    }
+  }
+
+  function updateEnemies() {
+    enemies.forEach(enemy => {
+      const dx = player.x - enemy.x;
+      const dy = player.y - enemy.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 0) {
+        enemy.x += (dx / dist) * BASE_ENEMY_SPEED * enemySpeedMultiplier;
+        enemy.y += (dy / dist) * BASE_ENEMY_SPEED * enemySpeedMultiplier;
+      }
+    });
+  }
+
+  function checkCollisions() {
+    // Projectiles vs Enemies
+    for (let i = enemies.length - 1; i >= 0; i--) {
+      let enemy = enemies[i];
+      for (let j = projectiles.length - 1; j >= 0; j--) {
+        let p = projectiles[j];
+        if (distance(enemy.x, enemy.y, p.x, p.y) < ENEMY_RADIUS + PROJECTILE_RADIUS) {
+          enemies.splice(i, 1);
+          projectiles.splice(j, 1);
+          score++;
+          scoreElem.textContent = `Puntos: ${score}`;
+          enemySpeedMultiplier = 1 + 0.25 * Math.floor(score / 10);
+          break;
+        }
+      }
+    }
+
+    // Enemy vs Player
+    for (let enemy of enemies) {
+      if (distance(enemy.x, enemy.y, player.x, player.y) < ENEMY_RADIUS + PLAYER_RADIUS) {
+        endGame();
+        break;
+      }
+    }
+  }
+
+  // --- DRAW FUNCTIONS ---
+  function clearCanvas() {
+    ctx.clearRect(0, 0, WIDTH, HEIGHT);
+  }
+
+  function drawPlayer() {
+    // body
+    ctx.fillStyle = PLAYER_COLOR;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, PLAYER_RADIUS, 0, Math.PI * 2);
+    ctx.fill();
+
+    // gun pointing to aimPos (if active) else to mousePos
+    let aimX = aiming.active ? aiming.x : mousePos.x;
+    let aimY = aiming.active ? aiming.y : mousePos.y;
+    const angle = Math.atan2(aimY - player.y, aimX - player.x);
+    const gunLength = PLAYER_RADIUS + 10;
+
+    ctx.strokeStyle = GUN_COLOR;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(player.x, player.y);
+    ctx.lineTo(player.x + Math.cos(angle) * gunLength, player.y + Math.sin(angle) * gunLength);
+    ctx.stroke();
+  }
+
+  function drawProjectiles() {
+    ctx.fillStyle = PROJECTILE_COLOR;
+    projectiles.forEach(p => {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, PROJECTILE_RADIUS, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  function drawEnemies() {
+    ctx.fillStyle = ENEMY_COLOR;
+    enemies.forEach(e => {
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, ENEMY_RADIUS, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  function drawJoystick() {
+    if (!joystick.active) return;
+    const baseX = joystick.startX;
+    const baseY = joystick.startY;
+    const knobX = joystick.currentX;
+    const knobY = joystick.currentY;
+
+    // base
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = '#777';
+    ctx.beginPath();
+    ctx.arc(baseX, baseY, joystick.baseRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // knob
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = '#444';
+    ctx.beginPath();
+    ctx.arc(knobX, knobY, joystick.knobRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // outline
+    ctx.globalAlpha = 0.18;
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#000';
+    ctx.beginPath();
+    ctx.arc(baseX, baseY, joystick.baseRadius + 2, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.globalAlpha = 1;
+  }
+
+  function drawAimIndicator() {
+    if (!aiming.active) return;
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = '#2db34a';
+    ctx.beginPath();
+    ctx.arc(aiming.x, aiming.y, 12, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // --- GAME LOOP ---
+  function gameLoop(ts) {
+    if (!lastTime) lastTime = ts;
+    const delta = ts - lastTime;
+    lastTime = ts;
+
+    WIDTH = canvas.clientWidth;
+    HEIGHT = canvas.clientHeight;
+
+    clearCanvas();
+
+    if (!gameOver) {
+      updatePlayer(delta);
+      updateProjectiles();
+      updateEnemies();
+      checkCollisions();
+
+      if (!lastSpawn || ts - lastSpawn > SPAWN_INTERVAL) {
+        spawnEnemy();
+        lastSpawn = ts;
+      }
+
+      // Handle continuous shooting while aiming active (fire rate control)
+      if (aiming.active) {
+        if (ts - aiming.lastShot > FIRE_RATE) {
+          spawnProjectileTowards(aiming.x, aiming.y);
+          aiming.lastShot = ts;
+        }
+      } else if (mouseDownRight) {
+        // desktop right mouse hold -> continuous shooting toward mouse
+        if (ts - aiming.lastShot > FIRE_RATE) {
+          spawnProjectileTowards(mousePos.x, mousePos.y);
+          aiming.lastShot = ts;
+        }
+      }
+    }
+
+    drawPlayer();
+    drawProjectiles();
+    drawEnemies();
+    drawJoystick();
+    drawAimIndicator();
+
+    if (!gameOver) {
+      requestAnimationFrame(gameLoop);
+    }
+  }
+
+  // --- GAME CONTROL ---
+  function endGame() {
+    gameOver = true;
+    restartBtn.style.display = 'block';
+  }
+
+  function resetGame() {
+    WIDTH = canvas.clientWidth;
+    HEIGHT = canvas.clientHeight;
+    player = { x: WIDTH / 2, y: HEIGHT / 2 };
+    projectiles = [];
+    enemies = [];
+    score = 0;
+    scoreElem.textContent = `Puntos: ${score}`;
+    enemySpeedMultiplier = 1;
+    gameOver = false;
+    restartBtn.style.display = 'none';
+    lastSpawn = performance.now();
+    lastTime = 0;
+    joystick.active = false;
+    joystick.touchId = null;
+    aiming.active = false;
+    aiming.touchId = null;
+    requestAnimationFrame(gameLoop);
+  }
+  restartBtn.addEventListener('click', resetGame);
+
+  // --- INPUT HANDLING ---
+  // Keyboard fallback
+  window.addEventListener('keydown', (e) => {
+    keysPressed[e.key.toLowerCase()] = true;
+  });
+  window.addEventListener('keyup', (e) => {
+    keysPressed[e.key.toLowerCase()] = false;
+  });
+
+  // Mouse fallback for desktop: move + right-click hold to shoot
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    mousePos.x = e.clientX - rect.left;
+    mousePos.y = e.clientY - rect.top;
+  });
+  canvas.addEventListener('mousedown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    // For desktop, left click could also shoot; here we use right click (button === 2)
+    if (e.button === 2) {
+      mouseDownRight = true;
+      aiming.active = false; // rely on mousePos for aim
+    } else {
+      // left click can also trigger a shot toward mouse
+      spawnProjectileTowards(x, y);
+    }
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (e.button === 2) {
+      mouseDownRight = false;
+    }
+  });
+  // prevent context menu on right click
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // TOUCH EVENTS
+  canvas.addEventListener('touchstart', (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    for (let i = 0; i < ev.changedTouches.length; i++) {
+      const t = ev.changedTouches[i];
+      const tx = t.clientX - rect.left;
+      const ty = t.clientY - rect.top;
+
+      // Decide if this touch is left-half (joystick) or right-half (aim)
+      if (tx < rect.width / 2 && !joystick.active) {
+        // Begin joystick
+        joystick.active = true;
+        joystick.touchId = t.identifier;
+        joystick.startX = tx;
+        joystick.startY = ty;
+        joystick.currentX = tx;
+        joystick.currentY = ty;
+        joystick.dx = 0;
+        joystick.dy = 0;
+        // ensure base and knob radii scale nicely with screen
+        joystick.baseRadius = Math.min(rect.width, rect.height) * 0.16;
+        joystick.knobRadius = Math.min(rect.width, rect.height) * 0.08;
+      } else if (tx >= rect.width / 2 && !aiming.active) {
+        // Begin aiming & shooting
+        aiming.active = true;
+        aiming.touchId = t.identifier;
+        aiming.x = tx;
+        aiming.y = ty;
+        aiming.lastShot = 0; // allow immediate shot
+      } else {
+        // if both already used, we ignore extra touches for gameplay
+      }
+    }
+    ev.preventDefault();
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    for (let i = 0; i < ev.changedTouches.length; i++) {
+      const t = ev.changedTouches[i];
+      const tx = t.clientX - rect.left;
+      const ty = t.clientY - rect.top;
+
+      // joystick move
+      if (joystick.active && t.identifier === joystick.touchId) {
+        const maxDist = joystick.baseRadius;
+        let dx = tx - joystick.startX;
+        let dy = ty - joystick.startY;
+        const dist = Math.hypot(dx, dy);
+        if (dist > maxDist) {
+          const scale = maxDist / dist;
+          dx *= scale;
+          dy *= scale;
+        }
+        joystick.currentX = joystick.startX + dx;
+        joystick.currentY = joystick.startY + dy;
+        joystick.dx = dx;
+        joystick.dy = dy;
+      }
+
+      // aiming move
+      if (aiming.active && t.identifier === aiming.touchId) {
+        aiming.x = tx;
+        aiming.y = ty;
+      }
+    }
+    ev.preventDefault();
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', (ev) => {
+    for (let i = 0; i < ev.changedTouches.length; i++) {
+      const t = ev.changedTouches[i];
+      // joystick end
+      if (joystick.active && t.identifier === joystick.touchId) {
+        joystick.active = false;
+        joystick.touchId = null;
+        joystick.dx = 0;
+        joystick.dy = 0;
+      }
+      // aiming end: single shot on lift — we'll also spawn one final projectile toward last position
+      if (aiming.active && t.identifier === aiming.touchId) {
+        // Spawn a single final shot at release to emulate tap-fire
+        spawnProjectileTowards(aiming.x, aiming.y);
+        aiming.active = false;
+        aiming.touchId = null;
+      }
+    }
+    ev.preventDefault();
+  }, { passive: false });
+
+  canvas.addEventListener('touchcancel', (ev) => {
+    // drop touches similarly
+    for (let i = 0; i < ev.changedTouches.length; i++) {
+      const t = ev.changedTouches[i];
+      if (joystick.active && t.identifier === joystick.touchId) {
+        joystick.active = false;
+        joystick.touchId = null;
+        joystick.dx = 0; joystick.dy = 0;
+      }
+      if (aiming.active && t.identifier === aiming.touchId) {
+        aiming.active = false;
+        aiming.touchId = null;
+      }
+    }
+    ev.preventDefault();
+  }, { passive: false });
+
+  // initial spawn and start
+  resetGame();
+
+})();
+</script>
+
+</body>
+</html>
